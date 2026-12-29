@@ -1,43 +1,28 @@
 
 def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame | None = None) -> dict:
-    """Entry confirmation on 5m; ICT requires an OB/FVG entry retest and rejection."""
+    """5m entry confirmation. ICT signals require an OB/FVG retest and rejection."""
     wf, side = cfg["workflow"], sig.side
-
     risk0 = (sig.entry - sig.sl) * side
-    if risk0 <= 0:
-        return dict(ready=False, wait="invalid setup risk", notes=[])
 
-    if df5 is None or len(df5) < 2:
-        return dict(ready=False, wait="not enough 5m candles for confirmation", notes=[])
+    if risk0 <= 0 or len(df5) < 3:
+        return dict(ready=False, wait="not enough valid 5m data or invalid setup risk", notes=[])
 
     o, h, l, c = (
         df5[k].to_numpy(dtype=float)
         for k in ("open", "high", "low", "close")
     )
-
     a5 = float(atr(df5).iloc[-1])
-    if not np.isfinite(a5) or a5 <= 0:
-        return dict(ready=False, wait="5m ATR is not available yet", notes=[])
-
     notes = []
     sig_time = pd.Timestamp(sig.time)
     after = df5.index > sig_time
     px = float(c[-1])
 
     if sig.entry_type == "limit":
-        touched = (
-            bool(
-                (
-                    (l[after] <= sig.entry)
-                    if side == 1
-                    else (h[after] >= sig.entry)
-                ).any()
-            )
-            if after.any()
-            else False
-        )
+        touched_mask = (
+            (l <= sig.entry) if side == 1 else (h >= sig.entry)
+        ) & after
 
-        if not touched:
+        if not touched_mask.any():
             return dict(
                 ready=False,
                 wait=f"limit entry {sig.entry:.{_dec(sig.symbol)}f} not reached yet",
@@ -57,46 +42,52 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
             )
         entry = px
 
-    # ICT-specific confirmation:
-    # price must revisit the OB/FVG overlap entry and reject it on the latest
-    # closed 5m candle. A candle from before the setup cannot confirm it.
+    # ICT-specific 5m retest and rejection confirmation.
     if sig.strategy == "ict":
-        if not after[-1]:
+        touch_indices = np.flatnonzero(touched_mask) if sig.entry_type == "limit" else np.array([], dtype=int)
+
+        if sig.entry_type != "limit":
             return dict(
                 ready=False,
-                wait="waiting for a new 5m candle after the ICT setup",
+                wait="ICT setup requires a limit retest of its OB/FVG overlap zone",
                 notes=notes,
             )
 
-        tolerance = 0.10 * a5
+        last_touch = int(touch_indices[-1])
+
+        if last_touch >= len(df5) - 1:
+            return dict(
+                ready=False,
+                wait="price has touched the ICT entry zone; waiting for the next 5m rejection candle",
+                notes=notes,
+            )
 
         if side == 1:
-            retest = l[-1] <= entry + tolerance
-            rejection = c[-1] > entry and c[-1] > o[-1]
+            ok = (
+                c[-1] > o[-1]
+                and c[-1] > sig.entry
+                and c[-1] > h[-2]
+            )
+            description = "bullish 5m rejection from the ICT entry zone"
         else:
-            retest = h[-1] >= entry - tolerance
-            rejection = c[-1] < entry and c[-1] < o[-1]
+            ok = (
+                c[-1] < o[-1]
+                and c[-1] < sig.entry
+                and c[-1] < l[-2]
+            )
+            description = "bearish 5m rejection from the ICT entry zone"
 
-        if not retest:
+        if not ok:
             return dict(
                 ready=False,
-                wait="ICT setup valid: waiting for price to retest the OB/FVG overlap entry",
+                wait="ICT entry zone touched; waiting for a 5m rejection candle in the trade direction",
                 notes=notes,
             )
 
-        if not rejection:
-            return dict(
-                ready=False,
-                wait="ICT entry retested: waiting for a 5m rejection candle in the trade direction",
-                notes=notes,
-            )
-
-        notes.append(
-            "ICT 5m confirmation: OB/FVG overlap entry retested and rejected in the trade direction"
-        )
+        notes.append(description + " confirmed after the retest")
 
     else:
-        # Existing confirmation for all non-ICT strategies.
+        # Existing generic confirmation for non-ICT strategies.
         ok = (
             c[-1] > o[-1] and c[-1] > h[-2]
             if side == 1
@@ -112,11 +103,7 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
 
         notes.append(
             "5m candle confirmed: closed "
-            + (
-                "up through the previous high"
-                if side == 1
-                else "down through the previous low"
-            )
+            + ("up through the previous high" if side == 1 else "down through the previous low")
         )
 
     # Optional 1m precision: refines an existing setup, never creates a trade.
@@ -145,11 +132,9 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
             entry = float(c1[-1]) if sig.entry_type == "market" else entry
             notes.append("1m confirmation candle agrees (precision entry)")
 
-    # Stop refinement from 5m structure:
-    # only tighten the setup stop, never widen it.
+    # Stop refinement from 5m structure.
     sl = float(sig.sl)
     seg = df5.iloc[-30:]
-
     piv = pivot_idx(
         seg["low"].to_numpy() if side == 1 else seg["high"].to_numpy(),
         2,
@@ -163,17 +148,11 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
             if side == 1
             else float(seg["high"].iloc[j] + 0.2 * a5)
         )
-
         tighter = cand > sl if side == 1 else cand < sl
 
-        if (
-            tighter
-            and (entry - cand) * side >= 1.0 * a5
-            and (entry - cand) * side > 0
-        ):
+        if tighter and (entry - cand) * side >= a5:
             notes.append(
-                f"stop refined to the last 5m swing ({cand:.{_dec(sig.symbol)}f}) "
-                f"instead of {sl:.{_dec(sig.symbol)}f}"
+                f"stop refined to the last 5m swing ({cand:.{_dec(sig.symbol)}f}) instead of {sl:.{_dec(sig.symbol)}f}"
             )
             sl = cand
 
