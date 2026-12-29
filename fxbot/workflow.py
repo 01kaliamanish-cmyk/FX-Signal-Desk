@@ -1,32 +1,268 @@
 
-def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame | None = None) -> dict:
-    """5m entry confirmation. ICT signals require an OB/FVG retest and rejection."""
+"""Multi-timeframe workflow: 1h plans, 15m confirms, 5m executes, 1m optional precision.
+
+    plan()      1h  -> trend, regime, swing levels and directional bias
+    setups()    15m -> fresh valid strategy setups
+    execute()   5m  -> entry confirmation, stop refinement and invalidation
+    evaluate()  all -> bias -> setup -> trigger -> risk -> final signal
+
+    Pass only CLOSED candles. WAIT and NO TRADE are valid answers.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from .analysis import trend_state
+from .backtest import pip_size
+from .confluence import combine
+from .config import load as load_config, enabled_strategies, spread_pips
+from .indicators import atr, pivot_idx
+from .news import upcoming_high
+from .regime import current_regime
+from .risk import dedupe, invalidated, position_size, validate
+from .sessions import session_labels
+from .strategies import STRATEGIES, FAMILIES
+
+
+BAR_MIN_WF = {
+    "1m": 1, "5m": 5, "15m": 15, "30m": 30,
+    "1h": 60, "4h": 240, "1d": 1440
+}
+
+NEUTRAL_OK = {"mean_reversion", "price_action", "ict"}
+MIN_BARS = {"plan": 260, "setup": 300, "execute": 40}
+WINDOW = 1500
+
+
+def _dec(symbol: str) -> int:
+    p = pip_size(symbol)
+    return 3 if p == 0.01 else 2 if p == 0.1 else 5
+
+
+# ------------------------------------------------------------------
+# 1. PLAN (1h)
+# ------------------------------------------------------------------
+
+def plan(df: pd.DataFrame, symbol: str) -> dict:
+    """Directional bias from the planning timeframe."""
+
+    if df is None or len(df) < MIN_BARS["plan"]:
+        return dict(
+            bias="NO TRADE",
+            trend=None,
+            regime=None,
+            levels=[],
+            reasons=["not enough 1h candles to plan"]
+        )
+
+    tr, rg = trend_state(df), current_regime(df)
+    a = float(atr(df).iloc[-1])
+    price = float(df["close"].iloc[-1])
+
+    hi = pivot_idx(df["high"].to_numpy(), 3, "max")[-3:]
+    lo = pivot_idx(df["low"].to_numpy(), 3, "min")[-3:]
+
+    levels = [
+        dict(
+            kind="resistance",
+            price=float(df["high"].iloc[i]),
+            t=df.index[i].isoformat()
+        )
+        for i in hi if df["high"].iloc[i] > price
+    ] + [
+        dict(
+            kind="support",
+            price=float(df["low"].iloc[i]),
+            t=df.index[i].isoformat()
+        )
+        for i in lo if df["low"].iloc[i] < price
+    ]
+
+    for level in levels:
+        level["zone"] = [
+            level["price"] - 0.25 * a,
+            level["price"] + 0.25 * a
+        ]
+
+    reasons = [
+        f"1h trend is {tr['label'].lower()} ({tr['structure']})",
+        f"1h regime is {rg['label']}"
+        + (
+            f" (ADX {rg['adx']})"
+            if rg["adx"] is not None else ""
+        )
+    ]
+
+    if rg["label"] == "volatile":
+        bias = "NO TRADE"
+        reasons.append("volatility is far above normal: stand aside")
+
+    elif (
+        tr["label"] == "Bullish"
+        and rg["label"] in ("trending", "transition")
+    ):
+        bias = "BUY"
+
+    elif (
+        tr["label"] == "Bearish"
+        and rg["label"] in ("trending", "transition")
+    ):
+        bias = "SELL"
+
+    else:
+        bias = "NEUTRAL"
+        reasons.append(
+            "no clear direction: only range / price-action ideas are allowed"
+        )
+
+    return dict(
+        bias=bias,
+        trend=tr,
+        regime=rg,
+        levels=levels,
+        atr=a,
+        reasons=reasons
+    )
+
+
+# ------------------------------------------------------------------
+# 2. SETUPS (15m)
+# ------------------------------------------------------------------
+
+def setups(
+    df: pd.DataFrame,
+    symbol: str,
+    bias: str,
+    cfg: dict,
+    enabled: list[str] | None = None,
+    mode: str = "scalp"
+):
+    """Return fresh valid signals and rejected messages."""
+
+    enabled = enabled or enabled_strategies(cfg)
+    age = cfg["workflow"]["setup_max_age_bars"]
+
+    d = df.iloc[-WINDOW:]
+    last = len(d) - 1
+
+    found, rejected = [], []
+
+    for name in enabled:
+        cls = STRATEGIES.get(name)
+
+        if cls is None:
+            rejected.append(f"{name}: strategy not registered")
+            continue
+
+        if mode not in cls.PRESETS:
+            continue
+
+        try:
+            sigs = cls(mode).generate(d, symbol)
+
+        except Exception as e:
+            rejected.append(f"{name}: error {type(e).__name__}")
+            continue
+
+        for s in dedupe(sigs, cfg["risk"]["dedupe_bars"]):
+
+            if s.idx < last - age + 1:
+                continue
+
+            why = invalidated(s, d)
+
+            if why:
+                rejected.append(
+                    f"{cls.label} {s.direction}: {why}"
+                )
+                continue
+
+            if bias == "NO TRADE":
+                continue
+
+            if (
+                (bias == "BUY" and s.side == -1)
+                or (bias == "SELL" and s.side == 1)
+            ):
+                rejected.append(
+                    f"{cls.label} {s.direction}: against the 1h "
+                    f"{bias.lower()} bias"
+                )
+                continue
+
+            if bias == "NEUTRAL" and s.family not in NEUTRAL_OK:
+                rejected.append(
+                    f"{cls.label} {s.direction}: "
+                    f"{FAMILIES.get(s.family, s.family)} "
+                    "needs a clear 1h direction"
+                )
+                continue
+
+            found.append(s)
+
+    return found, rejected
+
+
+# ------------------------------------------------------------------
+# 3. EXECUTE (5m, optional 1m)
+# ------------------------------------------------------------------
+
+def execute(
+    df5: pd.DataFrame,
+    sig,
+    a_setup: float,
+    cfg: dict,
+    df1: pd.DataFrame | None = None
+) -> dict:
+    """Confirm entries on 5m. ICT requires a retest and rejection."""
+
     wf, side = cfg["workflow"], sig.side
+
+    if df5 is None or len(df5) < 3:
+        return dict(
+            ready=False,
+            wait="not enough 5m candles",
+            notes=[]
+        )
+
     risk0 = (sig.entry - sig.sl) * side
 
-    if risk0 <= 0 or len(df5) < 3:
-        return dict(ready=False, wait="not enough valid 5m data or invalid setup risk", notes=[])
+    if risk0 <= 0:
+        return dict(
+            ready=False,
+            wait="invalid setup risk",
+            notes=[]
+        )
 
     o, h, l, c = (
         df5[k].to_numpy(dtype=float)
         for k in ("open", "high", "low", "close")
     )
+
     a5 = float(atr(df5).iloc[-1])
     notes = []
+
     sig_time = pd.Timestamp(sig.time)
-    after = df5.index > sig_time
+    after = np.asarray(df5.index > sig_time)
+
     px = float(c[-1])
 
+    # Check whether the original limit entry was reached after the setup.
+    touched_mask = (
+        (l <= sig.entry) if side == 1 else (h >= sig.entry)
+    ) & after
+
     if sig.entry_type == "limit":
-        touched_mask = (
-            (l <= sig.entry) if side == 1 else (h >= sig.entry)
-        ) & after
 
         if not touched_mask.any():
             return dict(
                 ready=False,
-                wait=f"limit entry {sig.entry:.{_dec(sig.symbol)}f} not reached yet",
-                notes=notes,
+                wait=(
+                    f"limit entry {sig.entry:.{_dec(sig.symbol)}f} "
+                    "not reached yet"
+                ),
+                notes=notes
             )
 
         notes.append("price has reached the limit entry zone")
@@ -34,32 +270,44 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
 
     else:
         moved = (px - sig.entry) * side / risk0
+
         if moved > wf["chase_r"]:
             return dict(
                 ready=False,
-                wait=f"price already ran {moved:.1f}R from the setup entry: wait for a pullback",
-                notes=notes,
+                wait=(
+                    f"price already ran {moved:.1f}R from the setup "
+                    "entry: wait for a pullback"
+                ),
+                notes=notes
             )
+
         entry = px
 
-    # ICT-specific 5m retest and rejection confirmation.
+    # ICT-specific confirmation.
     if sig.strategy == "ict":
-        touch_indices = np.flatnonzero(touched_mask) if sig.entry_type == "limit" else np.array([], dtype=int)
 
         if sig.entry_type != "limit":
             return dict(
                 ready=False,
-                wait="ICT setup requires a limit retest of its OB/FVG overlap zone",
-                notes=notes,
+                wait=(
+                    "ICT setup requires a limit retest of its "
+                    "OB/FVG overlap entry"
+                ),
+                notes=notes
             )
 
+        touch_indices = np.flatnonzero(touched_mask)
         last_touch = int(touch_indices[-1])
 
+        # Require a rejection candle AFTER the last touch.
         if last_touch >= len(df5) - 1:
             return dict(
                 ready=False,
-                wait="price has touched the ICT entry zone; waiting for the next 5m rejection candle",
-                notes=notes,
+                wait=(
+                    "price touched the ICT entry zone; waiting "
+                    "for the next 5m rejection candle"
+                ),
+                notes=notes
             )
 
         if side == 1:
@@ -68,26 +316,33 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
                 and c[-1] > sig.entry
                 and c[-1] > h[-2]
             )
-            description = "bullish 5m rejection from the ICT entry zone"
+            description = "bullish 5m rejection"
+
         else:
             ok = (
                 c[-1] < o[-1]
                 and c[-1] < sig.entry
                 and c[-1] < l[-2]
             )
-            description = "bearish 5m rejection from the ICT entry zone"
+            description = "bearish 5m rejection"
 
         if not ok:
             return dict(
                 ready=False,
-                wait="ICT entry zone touched; waiting for a 5m rejection candle in the trade direction",
-                notes=notes,
+                wait=(
+                    "ICT entry zone touched; waiting for a 5m "
+                    "rejection candle in the trade direction"
+                ),
+                notes=notes
             )
 
-        notes.append(description + " confirmed after the retest")
+        notes.append(
+            description + " confirmed after the retest"
+        )
 
+    # Existing confirmation for non-ICT strategies.
     else:
-        # Existing generic confirmation for non-ICT strategies.
+
         ok = (
             c[-1] > o[-1] and c[-1] > h[-2]
             if side == 1
@@ -97,19 +352,30 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
         if not ok:
             return dict(
                 ready=False,
-                wait="waiting for a 5m candle that closes in the trade direction through the previous high/low",
-                notes=notes,
+                wait=(
+                    "waiting for a 5m candle that closes in the "
+                    "trade direction through the previous high/low"
+                ),
+                notes=notes
             )
 
         notes.append(
             "5m candle confirmed: closed "
-            + ("up through the previous high" if side == 1 else "down through the previous low")
+            + (
+                "up through the previous high"
+                if side == 1
+                else "down through the previous low"
+            )
         )
 
-    # Optional 1m precision: refines an existing setup, never creates a trade.
+    # Optional 1m precision.
     if wf.get("use_precision"):
+
         if df1 is None or len(df1) < 30:
-            notes.append("1m precision requested but 1m data is missing, skipped")
+            notes.append(
+                "1m precision requested but 1m data is missing, skipped"
+            )
+
         else:
             o1, h1, l1, c1 = (
                 df1[k].to_numpy(dtype=float)
@@ -125,34 +391,50 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
             if not ok1:
                 return dict(
                     ready=False,
-                    wait="setup is valid, waiting for the 1m confirmation candle",
-                    notes=notes,
+                    wait=(
+                        "setup is valid, waiting for the "
+                        "1m confirmation candle"
+                    ),
+                    notes=notes
                 )
 
-            entry = float(c1[-1]) if sig.entry_type == "market" else entry
-            notes.append("1m confirmation candle agrees (precision entry)")
+            if sig.entry_type == "market":
+                entry = float(c1[-1])
+
+            notes.append(
+                "1m confirmation candle agrees (precision entry)"
+            )
 
     # Stop refinement from 5m structure.
     sl = float(sig.sl)
     seg = df5.iloc[-30:]
+
     piv = pivot_idx(
-        seg["low"].to_numpy() if side == 1 else seg["high"].to_numpy(),
+        seg["low"].to_numpy()
+        if side == 1
+        else seg["high"].to_numpy(),
         2,
-        "min" if side == 1 else "max",
+        "min" if side == 1 else "max"
     )
 
     if piv:
         j = piv[-1]
+
         cand = (
             float(seg["low"].iloc[j] - 0.2 * a5)
             if side == 1
             else float(seg["high"].iloc[j] + 0.2 * a5)
         )
-        tighter = cand > sl if side == 1 else cand < sl
+
+        tighter = (
+            cand > sl if side == 1 else cand < sl
+        )
 
         if tighter and (entry - cand) * side >= a5:
             notes.append(
-                f"stop refined to the last 5m swing ({cand:.{_dec(sig.symbol)}f}) instead of {sl:.{_dec(sig.symbol)}f}"
+                f"stop refined to the last 5m swing "
+                f"({cand:.{_dec(sig.symbol)}f}) instead of "
+                f"{sl:.{_dec(sig.symbol)}f}"
             )
             sl = cand
 
@@ -160,7 +442,356 @@ def execute(df5: pd.DataFrame, sig, a_setup: float, cfg: dict, df1: pd.DataFrame
         return dict(
             ready=False,
             wait="stop would be on the wrong side after refinement",
-            notes=notes,
+            notes=notes
         )
 
-    return dict(ready=True, entry=entry, sl=sl, notes=notes, wait=None)
+    return dict(
+        ready=True,
+        entry=entry,
+        sl=sl,
+        notes=notes,
+        wait=None
+    )
+
+
+# ------------------------------------------------------------------
+# 4. EVALUATE EVERYTHING
+# ------------------------------------------------------------------
+
+def evaluate(
+    symbol: str,
+    frames: dict,
+    cfg: dict | None = None,
+    events: list | None = None,
+    now: pd.Timestamp | None = None,
+    enabled: list[str] | None = None
+) -> dict:
+    """Return BUY / SELL / WAIT / NO TRADE and all workflow stages."""
+
+    cfg = cfg or load_config()
+    wf = cfg["workflow"]
+    now = now or pd.Timestamp.now(tz="UTC")
+
+    dec = _dec(symbol)
+
+    tf = dict(
+        plan=wf["plan"],
+        setup=wf["setup"],
+        execute=wf["execute"],
+        precision=wf["precision"]
+    )
+
+    out = dict(
+        symbol=symbol,
+        state="NO TRADE",
+        timeframes=tf,
+        stages={},
+        reasons=[],
+        rejected=[],
+        signal=None,
+        bias=None
+    )
+
+    stages = out["stages"]
+
+    def finish(state, reason=None):
+        out["state"] = state
+
+        if reason:
+            out["reasons"].append(reason)
+
+        return out
+
+    df_p, df_s, df_e, df_m = (
+        frames.get(tf[k])
+        for k in ("plan", "setup", "execute", "precision")
+    )
+
+    missing = [
+        tf[k]
+        for k, d in (
+            ("plan", df_p),
+            ("setup", df_s),
+            ("execute", df_e)
+        )
+        if d is None or len(d) < MIN_BARS[k]
+    ]
+
+    if missing:
+        stages["plan"] = dict(
+            status="fail",
+            text=f"missing or too short: {', '.join(missing)}"
+        )
+
+        return finish(
+            "NO TRADE",
+            f"not enough data on {', '.join(missing)}"
+        )
+
+    warn = (
+        upcoming_high(events or [], symbol, now)
+        if events else None
+    )
+
+    if warn:
+        stages["news"] = dict(
+            status="fail",
+            text=warn
+        )
+
+    # 1. Higher-timeframe plan.
+    pl = plan(df_p, symbol)
+    out["bias"] = pl["bias"]
+
+    out["plan"] = dict(
+        bias=pl["bias"],
+        trend=pl["trend"],
+        regime=pl["regime"],
+        reasons=pl["reasons"],
+        levels=pl["levels"][:6]
+    )
+
+    stages["plan"] = dict(
+        status=(
+            "pass"
+            if pl["bias"] in ("BUY", "SELL")
+            else "wait"
+            if pl["bias"] == "NEUTRAL"
+            else "fail"
+        ),
+        text=(
+            f"{tf['plan']} bias {pl['bias']}: "
+            + "; ".join(pl["reasons"])
+        )
+    )
+
+    if warn:
+        return finish("NO TRADE", warn)
+
+    if pl["bias"] == "NO TRADE":
+        return finish("NO TRADE", "; ".join(pl["reasons"]))
+
+    # 2. Fifteen-minute setup.
+    found, rejected = setups(
+        df_s,
+        symbol,
+        pl["bias"],
+        cfg,
+        enabled
+    )
+
+    out["rejected"] = rejected
+
+    reg15 = current_regime(df_s)
+    sess = str(session_labels(df_s.index)[-1])
+
+    in_kz = sess in (
+        "London KZ",
+        "NY AM KZ",
+        "NY PM KZ"
+    )
+
+    best = combine(
+        found,
+        reg15["label"],
+        pl["bias"] if pl["bias"] in ("BUY", "SELL") else "",
+        in_kz
+    )
+
+    if not best["side"]:
+        stages["setup"] = dict(
+            status="wait",
+            text=f"no valid {tf['setup']} setup right now"
+        )
+
+        return finish(
+            "WAIT",
+            "no valid setup on " + tf["setup"] + " yet"
+        )
+
+    sig = max(
+        best["signals"],
+        key=lambda s: s.rr
+    )
+
+    stages["setup"] = dict(
+        status="pass",
+        text=(
+            f"{tf['setup']} setup: "
+            + ", ".join(
+                sorted({
+                    STRATEGIES[s.strategy].label
+                    for s in best["signals"]
+                })
+            )
+        )
+    )
+
+    # 3. Five-minute entry trigger.
+    a15 = float(atr(df_s).iloc[-1])
+
+    ex = execute(
+        df_e,
+        sig,
+        a15,
+        cfg,
+        df_m
+    )
+
+    if not ex["ready"]:
+        stages["trigger"] = dict(
+            status="wait",
+            text=ex["wait"]
+        )
+
+        out["setup"] = dict(
+            strategy=sig.strategy,
+            direction=sig.direction,
+            entry=sig.entry,
+            sl=sig.sl,
+            tp=sig.tp
+        )
+
+        return finish("WAIT", ex["wait"])
+
+    stages["trigger"] = dict(
+        status="pass",
+        text="; ".join(ex["notes"]) or "confirmed"
+    )
+
+    # 4. Risk validation.
+    entry, sl = ex["entry"], ex["sl"]
+    risk = (entry - sl) * sig.side
+
+    rr_final = (
+        (sig.tp - entry) * sig.side / risk
+        if risk > 0 else 0
+    )
+
+    ok, why = validate(
+        dict(
+            side=sig.side,
+            entry=entry,
+            sl=sl,
+            tp=sig.tp
+        ),
+        a15,
+        symbol,
+        cfg,
+        sess,
+        reg15["vol_ratio"],
+        sig.family
+    )
+
+    if not ok:
+        stages["risk"] = dict(
+            status="fail",
+            text="; ".join(why)
+        )
+
+        out["rejected"] = out["rejected"] + [
+            f"{sig.direction} "
+            f"{STRATEGIES[sig.strategy].label}: {w}"
+            for w in why
+        ]
+
+        return finish(
+            "NO TRADE",
+            "risk check failed: " + "; ".join(why)
+        )
+
+    stages["risk"] = dict(
+        status="pass",
+        text=(
+            f"risk {risk / pip_size(symbol):.1f} pips, "
+            f"RR {rr_final:.2f}"
+        )
+    )
+
+    # 5. Final signal.
+    size = position_size(
+        cfg["risk"]["account"],
+        cfg["risk"]["risk_pct"],
+        entry,
+        sl,
+        symbol
+    )
+
+    cls = STRATEGIES[sig.strategy]
+
+    expl = [
+        sig.reason,
+        (
+            f"{tf['plan']} bias is {pl['bias']} "
+            f"({pl['trend']['label'].lower()}, "
+            f"{pl['regime']['label']})"
+        ),
+        *best["notes"],
+        *ex["notes"]
+    ]
+
+    expl += [
+        f"also supported by {STRATEGIES[s.strategy].label}"
+        for s in best["signals"]
+        if s is not sig
+    ][:3]
+
+    if best["opposing"]:
+        expl.append(
+            "note: "
+            + ", ".join(best["opposing"])
+            + " ideas point the other way"
+        )
+
+    signal = dict(
+        instrument=symbol,
+        direction=sig.direction,
+        strategy=cls.label,
+        strategy_key=sig.strategy,
+        family=sig.family,
+        timeframe=(
+            f"{tf['setup']} setup, "
+            f"{tf['execute']} entry "
+            f"(plan {tf['plan']})"
+        ),
+        entry=round(entry, dec),
+        entry_zone=[
+            round(min(entry, sig.entry), dec),
+            round(max(entry, sig.entry), dec)
+        ],
+        stop_loss=round(sl, dec),
+        take_profit=[
+            round(float(entry + sig.side * risk), dec),
+            round(float(sig.tp), dec)
+        ],
+        risk_reward=round(rr_final, 2),
+        risk_pips=round(risk / pip_size(symbol), 1),
+        confidence=best["score"],
+        confidence_note=(
+            "confluence score (how much independent evidence "
+            "lines up), not a win probability"
+        ),
+        regime=reg15["label"],
+        timestamp=pd.Timestamp(df_e.index[-1]).isoformat(),
+        invalidation=sig.invalidation,
+        entry_type=sig.entry_type,
+        expiry=int(getattr(sig, "expiry", 0) or 0),
+        dec=dec,
+        exec_min=BAR_MIN_WF.get(tf["execute"], 5),
+        setup_min=BAR_MIN_WF.get(tf["setup"], 15),
+        explanation=expl,
+        position=size,
+        rejection_reasons=out["rejected"][:5]
+    )
+
+    out["signal"] = signal
+
+    out["setup"] = dict(
+        strategy=sig.strategy,
+        direction=sig.direction,
+        entry=sig.entry,
+        sl=sig.sl,
+        tp=sig.tp
+    )
+
+    return finish(sig.direction)
