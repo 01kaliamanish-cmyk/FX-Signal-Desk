@@ -1,5 +1,6 @@
+
 """Analysis engine: trend, key levels (PDH/PDL, Asia, session H/L, weekly, swings, round-number
-handles), chart patterns, and a graded trade signal with SL/TP and plain-English reasons.
+handles), chart patterns, liquidity, and a graded trade signal with SL/TP and plain-English reasons.
 
 Everything returned is plain dict/list/str/float so the dashboard (JSON) and Telegram text
 both use the same result. Uses only closed candles - no lookahead.
@@ -11,6 +12,7 @@ import pandas as pd
 
 from .backtest import pip_size, trade_outcome
 from .indicators import atr, ema, pivot_idx
+from .liquidity import detect_liquidity
 from .config import load as load_config, enabled_strategies
 from .modes import MODES
 from .patterns import more_patterns, sr_levels
@@ -297,11 +299,11 @@ def detect_patterns(df: pd.DataFrame, levels: list[dict], n: int = 3) -> list[di
         if L_["kind"] != "liquidity":
             continue
         for j in range(max(last - 2, 0), last + 1):
-            if h[j] > L_["price"] > c[j] and L_["price"] > c[last - 3]:
+            if h[j] > L_["price"] > c[j] and L_["price"] > c[max(last - 3, 0)]:
                 pats.append(dict(name=f"Liquidity sweep of {L_['name']}", side=-1, status="confirmed", time=t(j),
                                  brk_recent=True, note="wick above then closed back below (stop-run)"))
                 break
-            if l[j] < L_["price"] < c[j] and L_["price"] < c[last - 3]:
+            if l[j] < L_["price"] < c[j] and L_["price"] < c[max(last - 3, 0)]:
                 pats.append(dict(name=f"Liquidity sweep of {L_['name']}", side=1, status="confirmed", time=t(j),
                                  brk_recent=True, note="wick below then closed back above (stop-run)"))
                 break
@@ -385,7 +387,7 @@ def analyze(symbol: str, mode: str, df: pd.DataFrame, df_htf: pd.DataFrame | Non
             strict: bool = True, min_ratio: float = 0.6, *, interval: str | None = None,
             signals: bool = True, intraday: bool | None = None, cfg: dict | None = None, detail: bool = True) -> dict:
     """mode: the tuned view ('scalp' / 'swing' / 'daily') or 'view' for analysis-only timeframes.
-    signals=False gives levels, zones, averages, patterns and trend but never a trade signal."""
+    signals=False gives levels, zones, averages, patterns, liquidity and trend but never a trade signal."""
     pip = pip_size(symbol)
     dec = 3 if pip == 0.01 else 2 if pip == 0.1 else 5
     cfg = cfg or load_config()
@@ -406,7 +408,25 @@ def analyze(symbol: str, mode: str, df: pd.DataFrame, df_htf: pd.DataFrame | Non
         if interval == "1M":
             ren["Weekly Open"] = "Monthly Open"
         levels = [dict(L, name=ren.get(L["name"], L["name"])) for L in levels if L["name"] not in ("PWH", "PWL")]
+
     pats = detect_patterns(df, levels)
+
+    # ICT liquidity: equal highs/lows, BSL/SSL pools and confirmed sweeps.
+    liquidity = detect_liquidity(df)
+
+    # Add recent BSL/SSL sweeps to the chart pattern list.
+    # The liquidity module returns indexes relative to the original dataframe.
+    for sweep in liquidity["sweeps"]:
+        if sweep["index"] >= len(df) - 3:
+            pats.append(dict(
+                name=f"{sweep['side']} Liquidity Sweep",
+                side=1 if sweep["direction"] == "BUY" else -1,
+                status="confirmed",
+                time=sweep["time"],
+                brk_recent=True,
+                note=sweep["reason"],
+            ))
+
     fvgs, obs = find_fvgs(df), find_obs(df)
     rng = dealing_range(df)
     smas = sma_values(df)
@@ -527,6 +547,27 @@ def analyze(symbol: str, mode: str, df: pd.DataFrame, df_htf: pd.DataFrame | Non
 
     watch = []
     if not signal:
+        # Show nearby active BSL / SSL liquidity pools.
+        active_pools = [
+            p for p in liquidity["pools"]
+            if p["status"] == "active"
+        ]
+        active_pools.sort(key=lambda p: abs(p["level"] - price))
+
+        for pool in active_pools[:3]:
+            distance = (pool["level"] - price) / pip
+            watch.append(
+                f"{pool['name']} at {pool['level']:.{dec}f} "
+                f"({distance:+.1f} pips; {pool['touches']} touches)"
+            )
+
+        # Show the latest liquidity sweeps.
+        for sweep in liquidity["sweeps"][-2:]:
+            watch.append(
+                f"{sweep['side']} sweep: {sweep['direction']} "
+                f"at {sweep['level']:.{dec}f}"
+            )
+
         watch += rejected[:2]
         above = [L for L in levels if L["price"] > price and L["kind"] != "day"][:1]
         below = [L for L in levels if L["price"] < price and L["kind"] != "day"][:1]
@@ -547,7 +588,8 @@ def analyze(symbol: str, mode: str, df: pd.DataFrame, df_htf: pd.DataFrame | Non
                 strategies=rows, history=hist, regime=reg,
                 time=df.index[-1].isoformat(), session=sess, trend=trend,
                 htf=dict(name=htf_name, **htf) if htf else None, smas={str(k): v for k, v in smas.items()},
-                levels=levels, patterns=pats, zones=dict(fvgs=fvgs, obs=obs), range=rng, signal=signal, watch=watch)
+                levels=levels, patterns=pats, liquidity=liquidity,
+                zones=dict(fvgs=fvgs, obs=obs), range=rng, signal=signal, watch=watch)
 
 
 # ---------------------------------------------------------------- text
@@ -562,4 +604,3 @@ def format_text(an: dict) -> str:
         return "\n".join(lines)
     from .alerts import from_analysis
     return from_analysis(an)
-
