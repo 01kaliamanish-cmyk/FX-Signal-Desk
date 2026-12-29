@@ -44,45 +44,168 @@ def _dec(symbol: str) -> int:
 # 1. PLAN (1h)
 # ------------------------------------------------------------------
 
+
 def plan(df: pd.DataFrame, symbol: str) -> dict:
-    """Directional bias from the planning timeframe."""
+    """1H ICT planning: market structure, BOS/CHoCH and premium/discount."""
+
+    empty = dict(
+        bias="NO TRADE",
+        trend=None,
+        regime=None,
+        levels=[],
+        reasons=["not enough 1h candles to plan"],
+        structure=None,
+        structure_bias="NEUTRAL",
+        premium_discount=None,
+        dealing_range=None,
+        bos=None,
+        choch=None,
+    )
 
     if df is None or len(df) < MIN_BARS["plan"]:
-        return dict(
-            bias="NO TRADE",
-            trend=None,
-            regime=None,
-            levels=[],
-            reasons=["not enough 1h candles to plan"]
-        )
+        return empty
 
     tr, rg = trend_state(df), current_regime(df)
     a = float(atr(df).iloc[-1])
     price = float(df["close"].iloc[-1])
 
-    hi = pivot_idx(df["high"].to_numpy(), 3, "max")[-3:]
-    lo = pivot_idx(df["low"].to_numpy(), 3, "min")[-3:]
+    if not np.isfinite(a) or a <= 0 or not np.isfinite(price):
+        return empty
 
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    closes = df["close"].to_numpy(dtype=float)
+
+    # Only confirmed pivots are used.
+    hi = pivot_idx(highs, 3, "max")
+    lo = pivot_idx(lows, 3, "min")
+
+    hi = [int(i) for i in hi if i < len(df) - 3]
+    lo = [int(i) for i in lo if i < len(df) - 3]
+
+    recent_hi = hi[-4:]
+    recent_lo = lo[-4:]
+
+    # Classify swing highs and lows.
+    swing_highs = []
+    for j, i in enumerate(recent_hi):
+        value = float(highs[i])
+        label = "SH"
+
+        if j > 0:
+            previous = float(highs[recent_hi[j - 1]])
+            label = "HH" if value > previous else "LH"
+
+        swing_highs.append({
+            "type": label,
+            "price": value,
+            "time": df.index[i].isoformat(),
+            "idx": i,
+        })
+
+    swing_lows = []
+    for j, i in enumerate(recent_lo):
+        value = float(lows[i])
+        label = "SL"
+
+        if j > 0:
+            previous = float(lows[recent_lo[j - 1]])
+            label = "HL" if value > previous else "LL"
+
+        swing_lows.append({
+            "type": label,
+            "price": value,
+            "time": df.index[i].isoformat(),
+            "idx": i,
+        })
+
+    # Determine the underlying swing structure.
+    structure_bias = "NEUTRAL"
+
+    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
+        last_high = swing_highs[-1]["type"]
+        last_low = swing_lows[-1]["type"]
+
+        if last_high == "HH" and last_low == "HL":
+            structure_bias = "BULLISH"
+
+        elif last_high == "LH" and last_low == "LL":
+            structure_bias = "BEARISH"
+
+    # Detect breaks of the latest confirmed swing levels.
+    last_swing_high = swing_highs[-1] if swing_highs else None
+    last_swing_low = swing_lows[-1] if swing_lows else None
+
+    bos = None
+    choch = None
+
+    if last_swing_high and price > last_swing_high["price"]:
+        event = {
+            "direction": "BULLISH",
+            "level": last_swing_high["price"],
+            "time": df.index[-1].isoformat(),
+        }
+
+        if structure_bias == "BEARISH":
+            choch = event
+        else:
+            bos = event
+
+    elif last_swing_low and price < last_swing_low["price"]:
+        event = {
+            "direction": "BEARISH",
+            "level": last_swing_low["price"],
+            "time": df.index[-1].isoformat(),
+        }
+
+        if structure_bias == "BULLISH":
+            choch = event
+        else:
+            bos = event
+
+    # Premium/discount based on the latest confirmed dealing range.
+    dealing_range = None
+    premium_discount = None
+    midpoint = None
+
+    if last_swing_high and last_swing_low:
+        range_high = last_swing_high["price"]
+        range_low = last_swing_low["price"]
+
+        if range_high > range_low:
+            midpoint = (range_high + range_low) / 2.0
+
+            dealing_range = {
+                "high": range_high,
+                "low": range_low,
+                "equilibrium": midpoint,
+            }
+
+            premium_discount = (
+                "PREMIUM" if price > midpoint else "DISCOUNT"
+            )
+
+    # Build nearby support and resistance levels.
     levels = [
         dict(
             kind="resistance",
-            price=float(df["high"].iloc[i]),
-            t=df.index[i].isoformat()
+            price=float(highs[i]),
+            t=df.index[i].isoformat(),
         )
-        for i in hi if df["high"].iloc[i] > price
+        for i in hi[-3:] if highs[i] > price
     ] + [
         dict(
             kind="support",
-            price=float(df["low"].iloc[i]),
-            t=df.index[i].isoformat()
+            price=float(lows[i]),
+            t=df.index[i].isoformat(),
         )
-        for i in lo if df["low"].iloc[i] < price
+        for i in lo[-3:] if lows[i] < price
     ]
 
     for level in levels:
         level["zone"] = [
             level["price"] - 0.25 * a,
-            level["price"] + 0.25 * a
+            level["price"] + 0.25 * a,
         ]
 
     reasons = [
@@ -91,21 +214,50 @@ def plan(df: pd.DataFrame, symbol: str) -> dict:
         + (
             f" (ADX {rg['adx']})"
             if rg["adx"] is not None else ""
-        )
+        ),
+        f"1h swing structure is {structure_bias.lower()}",
     ]
 
+    if premium_discount:
+        reasons.append(
+            f"price is in {premium_discount.lower()} of the dealing range"
+        )
+
+    if bos:
+        reasons.append(
+            f"bullish/bearish BOS: {bos['direction'].lower()} "
+            f"break of {bos['level']:.5f}"
+        )
+
+    if choch:
+        reasons.append(
+            f"CHoCH detected: {choch['direction'].lower()} "
+            f"change of character"
+        )
+
+    # Determine directional bias.
     if rg["label"] == "volatile":
         bias = "NO TRADE"
         reasons.append("volatility is far above normal: stand aside")
 
+    elif choch:
+        bias = (
+            "BUY" if choch["direction"] == "BULLISH" else "SELL"
+        )
+        reasons.append("CHoCH provides a potential directional shift")
+
     elif (
-        tr["label"] == "Bullish"
+        structure_bias == "BULLISH"
+        and tr["label"] == "Bullish"
+        and premium_discount != "PREMIUM"
         and rg["label"] in ("trending", "transition")
     ):
         bias = "BUY"
 
     elif (
-        tr["label"] == "Bearish"
+        structure_bias == "BEARISH"
+        and tr["label"] == "Bearish"
+        and premium_discount != "DISCOUNT"
         and rg["label"] in ("trending", "transition")
     ):
         bias = "SELL"
@@ -113,7 +265,7 @@ def plan(df: pd.DataFrame, symbol: str) -> dict:
     else:
         bias = "NEUTRAL"
         reasons.append(
-            "no clear direction: only range / price-action ideas are allowed"
+            "1h ICT structure is not sufficiently aligned for a directional bias"
         )
 
     return dict(
@@ -122,7 +274,17 @@ def plan(df: pd.DataFrame, symbol: str) -> dict:
         regime=rg,
         levels=levels,
         atr=a,
-        reasons=reasons
+        reasons=reasons,
+        structure={
+            "bias": structure_bias,
+            "highs": swing_highs,
+            "lows": swing_lows,
+        },
+        structure_bias=structure_bias,
+        premium_discount=premium_discount,
+        dealing_range=dealing_range,
+        bos=bos,
+        choch=choch,
     )
 
 
