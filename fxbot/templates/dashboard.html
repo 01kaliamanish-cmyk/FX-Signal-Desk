@@ -333,6 +333,10 @@ button[aria-pressed="true"] { border-color: var(--hud); box-shadow: 0 0 0 1px va
   <div class="cols">
     <div class="card"><h2>Trend, averages and range</h2><div id="trend"></div></div>
     <div class="card"><h2>Patterns</h2><div class="scroll" id="pats"></div></div>
+<div class="card">
+  <h2>Liquidity · BSL / SSL & Sweeps</h2>
+  <div class="scroll" id="liquidity"></div>
+</div>
     <div class="card"><h2>Key levels</h2><div class="scroll" id="levels"></div></div>
   </div>
   <div class="card" id="newsCard">
@@ -810,8 +814,9 @@ function renderChips() {
 }
 function renderPanels() {
   const an = AN, d = an.price_dec, f = (x) => Number(x).toFixed(d), s = SG;
-  renderChips();
-  renderWorkflow(); renderStrategies();
+ renderChips();
+renderLiquidity();
+renderWorkflow(); renderStrategies();
   $('#tfs').innerHTML = TFLIST.map((t) => { const has = PD.tfs[t.key], sg = has && pickSignal(t.key).sg;
     return `<button data-t="${t.key}" aria-pressed="${t.key === tf}" ${has ? '' : 'disabled'}>${esc(t.label)}${sg ? `<i class="dot ${sg.side === 'BUY' ? 'buy' : 'sell'}"></i>` : ''}</button>`; }).join('');
   $('#toggles').innerHTML = TOGGLES.filter((t) => !(!SESS_TF.includes(tf) && t[0] === 'sessions') && !(t[0] === 'mtf' && !(PD.workflow && PD.workflow.plan && PD.workflow.plan.levels))).map(([k, label, tok]) =>
@@ -867,6 +872,35 @@ function renderPanels() {
     <div class="kv"><span>ATR</span><span class="num">${an.atr_pips} pips</span></div>`;
   $('#levels').innerHTML = `<table><thead><tr><th>Level</th><th style="text-align:right">Price</th><th style="text-align:right">Pips</th></tr></thead><tbody>${an.levels.filter((l) => l.kind !== 'handle').slice(0, 18).map((l) => `<tr><td>${esc(l.name)}</td><td class="n">${f(l.price)}</td><td class="n ${l.dist_pips > 0 ? 'dn' : 'up'}">${(l.dist_pips > 0 ? '+' : '') + l.dist_pips.toFixed(1)}</td></tr>`).join('')}</tbody></table>`;
   $('#pats').innerHTML = an.patterns.length ? an.patterns.map((p) => `<div class="pat"><b class="${p.side > 0 ? 'up' : p.side < 0 ? 'dn' : 'flat'}">${p.side > 0 ? 'Bullish' : p.side < 0 ? 'Bearish' : 'Neutral'}</b> ${esc(p.name)} <span class="pill">${esc(p.status)}</span><div class="note">${esc(p.note)}</div></div>`).join('') : '<div class="note">No patterns on the latest candles.</div>';
+}
+  /* ---------- liquidity pools and sweeps ---------- */
+  
+function renderLiquidity() {
+  const liq = AN.liquidity || {};
+  const pools = liq.pools || [];
+  const sweeps = liq.sweeps || [];
+
+  const el = $('#liquidity');
+  if (!el) return;
+
+  el.innerHTML =
+    '<h3>Liquidity · BSL / SSL</h3>' +
+    pools.map(p =>
+      `<div class="pat">
+        <b>${esc(p.name || p.side)}</b>
+        <span class="pill">${esc(p.status || 'active')}</span>
+        <div class="note">Level: ${Number(p.level).toFixed(5)} · Touches: ${p.touches || 0}</div>
+      </div>`
+    ).join('') +
+    sweeps.slice(-5).map(s =>
+      `<div class="pat">
+        <b class="${s.direction === 'BUY' ? 'up' : 'dn'}">${esc(s.direction)} Liquidity Sweep</b>
+        <div class="note">${esc(s.reason || '')}</div>
+      </div>`
+    ).join('') +
+    (!pools.length && !sweeps.length
+      ? '<div class="note">No liquidity pools or sweeps detected yet.</div>'
+      : '');
 }
 
 /* ---------- workflow card and strategy selector ---------- */
