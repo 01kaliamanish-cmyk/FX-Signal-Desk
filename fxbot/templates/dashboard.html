@@ -814,9 +814,10 @@ function renderChips() {
 }
 function renderPanels() {
   const an = AN, d = an.price_dec, f = (x) => Number(x).toFixed(d), s = SG;
- renderChips();
+renderChips();
 renderLiquidity();
-renderWorkflow(); renderStrategies();
+renderWorkflow();
+renderStrategies();
   $('#tfs').innerHTML = TFLIST.map((t) => { const has = PD.tfs[t.key], sg = has && pickSignal(t.key).sg;
     return `<button data-t="${t.key}" aria-pressed="${t.key === tf}" ${has ? '' : 'disabled'}>${esc(t.label)}${sg ? `<i class="dot ${sg.side === 'BUY' ? 'buy' : 'sell'}"></i>` : ''}</button>`; }).join('');
   $('#toggles').innerHTML = TOGGLES.filter((t) => !(!SESS_TF.includes(tf) && t[0] === 'sessions') && !(t[0] === 'mtf' && !(PD.workflow && PD.workflow.plan && PD.workflow.plan.levels))).map(([k, label, tok]) =>
