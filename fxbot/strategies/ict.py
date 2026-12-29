@@ -1,6 +1,9 @@
 
 """ICT / smart-money strategy:
-liquidity sweep -> displacement + MSS + FVG + Order Block confirmation.
+liquidity sweep -> MSS -> displacement -> FVG + Order Block confluence.
+
+Signals use closed candles only. The Order Block is the last opposing
+candle between the sweep and the displacement candle.
 """
 from __future__ import annotations
 
@@ -12,44 +15,98 @@ from ..sessions import day_levels, killzone_mask, session_labels
 from .base import Signal, Strategy
 
 
-def order_block_overlaps_fvg(side, sweep_bar, current_bar, o, h, l, c):
-    """Find the last opposing candle before displacement and check FVG overlap."""
+def find_order_block(side, sweep_bar, displacement_bar, o, h, l, c):
+    """Return the last opposing candle's zone, or None if none is found."""
 
-    if side == -1:
-        fvg_low, fvg_high = h[current_bar], l[current_bar - 2]
-    else:
-        fvg_low, fvg_high = h[current_bar - 2], l[current_bar]
-
-    for j in range(current_bar - 2, sweep_bar, -1):
+    for j in range(displacement_bar - 1, sweep_bar, -1):
         bullish = c[j] > o[j]
+        bearish = c[j] < o[j]
 
         if side == -1 and bullish:
-            return max(l[j], fvg_low) <= min(h[j], fvg_high)
+            return float(l[j]), float(h[j]), j
 
-        if side == 1 and not bullish:
-            return max(l[j], fvg_low) <= min(h[j], fvg_high)
+        if side == 1 and bearish:
+            return float(l[j]), float(h[j]), j
 
-    return False
+    return None
+
+
+def fvg_zone(side, i, h, l):
+    """Return the three-candle FVG zone ending at candle i."""
+
+    if i < 2:
+        return None
+
+    if side == -1:
+        # Bearish FVG: current high below the low two candles earlier.
+        if h[i] < l[i - 2]:
+            return float(h[i]), float(l[i - 2])
+
+    else:
+        # Bullish FVG: current low above the high two candles earlier.
+        if l[i] > h[i - 2]:
+            return float(h[i - 2]), float(l[i])
+
+    return None
+
+
+def ob_fvg_overlap(ob, fvg):
+    """Return the shared OB/FVG price zone, or None."""
+
+    if ob is None or fvg is None:
+        return None
+
+    low = max(ob[0], fvg[0])
+    high = min(ob[1], fvg[1])
+
+    if low >= high:
+        return None
+
+    return low, high
 
 
 class ICT(Strategy):
     name = "ict"
-    label = "ICT sweep + FVG + OB"
+    label = "ICT sweep + MSS + FVG + OB"
     family = "ict"
     style = "scalp"
-    summary = "Liquidity sweep, MSS, displacement, FVG and Order Block overlap confirmation."
+    summary = (
+        "Liquidity sweep, structural MSS, displacement, "
+        "Fair Value Gap and Order Block confluence."
+    )
     requires = ("OHLC candles", "sessions (New York time)")
 
     PRESETS = {
         "scalp": dict(
-            interval="15m", rr=2.0, max_bars=8, disp_atr=0.9, kz=True,
-            expiry=6, sl_buf=0.15, swing_n=3, cooldown=8, bias_ema=None,
-            levels=("asia_h", "asia_l", "pd_h", "pd_l", "swing_h", "swing_l")
+            interval="15m",
+            rr=2.0,
+            max_bars=8,
+            disp_atr=0.9,
+            kz=True,
+            expiry=6,
+            sl_buf=0.15,
+            swing_n=3,
+            mss_lookback=12,
+            cooldown=8,
+            bias_ema=None,
+            levels=(
+                "asia_h", "asia_l", "pd_h", "pd_l",
+                "swing_h", "swing_l"
+            ),
         ),
         "swing": dict(
-            interval="4h", rr=3.0, max_bars=6, disp_atr=1.0, kz=False,
-            expiry=8, sl_buf=0.2, swing_n=4, cooldown=6, bias_ema=50,
-            levels=("pd_h", "pd_l", "swing_h", "swing_l")
+            interval="4h",
+            rr=3.0,
+            max_bars=6,
+            disp_atr=1.0,
+            kz=False,
+            expiry=8,
+            sl_buf=0.2,
+            swing_n=4,
+            mss_lookback=20,
+            cooldown=6,
+            bias_ema=50,
+            levels=("pd_h", "pd_l", "swing_h", "swing_l"),
         ),
     }
 
@@ -57,109 +114,224 @@ class ICT(Strategy):
         p = self.preset
         n = len(df)
 
+        if n < 80:
+            return []
+
         o, h, l, c = (
-            df[k].to_numpy() for k in ("open", "high", "low", "close")
+            df[k].to_numpy(dtype=float)
+            for k in ("open", "high", "low", "close")
         )
 
-        a = atr(df).to_numpy()
-        lv = day_levels(df)
-        lv["swing_h"], lv["swing_l"] = swing_points(df, p["swing_n"])
+        a = atr(df).to_numpy(dtype=float)
 
-        L = {k: lv[k].to_numpy() for k in p["levels"]}
-        kz = killzone_mask(df.index) if p["kz"] else np.ones(n, dtype=bool)
-        bias = ema(df["close"], p["bias_ema"]).to_numpy() if p["bias_ema"] else None
+        lv = day_levels(df)
+        lv["swing_h"], lv["swing_l"] = swing_points(
+            df, p["swing_n"]
+        )
+
+        levels = {
+            key: lv[key].to_numpy(dtype=float)
+            for key in p["levels"]
+        }
+
+        kz = (
+            killzone_mask(df.index)
+            if p["kz"]
+            else np.ones(n, dtype=bool)
+        )
+
+        bias = (
+            ema(df["close"], p["bias_ema"]).to_numpy(dtype=float)
+            if p["bias_ema"]
+            else None
+        )
+
         sess = session_labels(df.index)
         reg = regime_series(df)
 
         sigs: list[Signal] = []
         pending = None
-        last = -10**9
+        last_signal = -10**9
 
         for i in range(60, n):
-            if np.isnan(a[i]):
+            if not np.isfinite(a[i]) or a[i] <= 0:
                 continue
 
-            if pending and i - pending["bar"] > p["max_bars"]:
-                pending = None
+            # Expire an old sweep if its setup did not develop in time.
+            if pending is not None:
+                if i - pending["bar"] > p["max_bars"]:
+                    pending = None
 
-            # 1. Detect liquidity sweep.
-            if pending is None and kz[i] and i - last > p["cooldown"]:
-                for name, arr in L.items():
-                    lvl = arr[i]
+            # 1. Detect a liquidity sweep and reclaim.
+            if (
+                pending is None
+                and kz[i]
+                and i - last_signal > p["cooldown"]
+            ):
+                for name, arr in levels.items():
+                    level = arr[i]
 
-                    if np.isnan(lvl):
+                    if not np.isfinite(level):
                         continue
 
-                    if name.endswith("_h") and h[i] > lvl > c[i] and (
-                        bias is None or c[i] < bias[i]
+                    # Buy-side liquidity swept and reclaimed: bearish idea.
+                    if (
+                        name.endswith("_h")
+                        and h[i] > level > c[i]
+                        and (bias is None or c[i] < bias[i])
                     ):
-                        pending = dict(side=-1, bar=i, level=name)
+                        pending = {
+                            "side": -1,
+                            "bar": i,
+                            "level": name,
+                            "price": float(level),
+                        }
                         break
 
-                    if name.endswith("_l") and l[i] < lvl < c[i] and (
-                        bias is None or c[i] > bias[i]
+                    # Sell-side liquidity swept and reclaimed: bullish idea.
+                    if (
+                        name.endswith("_l")
+                        and l[i] < level < c[i]
+                        and (bias is None or c[i] > bias[i])
                     ):
-                        pending = dict(side=1, bar=i, level=name)
+                        pending = {
+                            "side": 1,
+                            "bar": i,
+                            "level": name,
+                            "price": float(level),
+                        }
                         break
 
-            # 2. Check displacement, MSS, FVG and Order Block.
-            if pending and i >= pending["bar"] + 1:
-                s, side = pending["bar"], pending["side"]
+            if pending is None:
+                continue
 
-                if side == -1:
-                    body = o[i - 1] - c[i - 1]
-                    fvg = l[i - 2] > h[i]
-                    mss = c[i - 1] < l[max(s - 3, 0):i - 1].min()
+            sweep = pending["bar"]
+            side = pending["side"]
+            displacement = i - 1
 
-                    ob = (
-                        fvg and
-                        order_block_overlaps_fvg(-1, s, i, o, h, l, c)
-                    )
+            # Need enough candles between the sweep and displacement.
+            if displacement <= sweep:
+                continue
 
-                    if fvg and mss and ob and body >= p["disp_atr"] * a[i - 1]:
-                        entry = (l[i - 2] + h[i]) / 2
-                        slp = h[s:i + 1].max() + p["sl_buf"] * a[i]
-                        risk = slp - entry
+            # 2. Define the pre-sweep structure.
+            lookback_start = max(0, sweep - p["mss_lookback"])
 
-                        if entry > c[i] and 0.3 * a[i] <= risk <= 4 * a[i]:
-                            sigs.append(
-                                Signal(
-                                    i, df.index[i], symbol, self.name, self.mode,
-                                    -1, entry, slp, entry - p["rr"] * risk,
-                                    p["rr"], "limit", p["expiry"],
-                                    f"{pending['level']} sweep -> MSS + FVG + OB (short)",
-                                    sess[i], self.family, p["interval"], str(reg[i]),
-                                    "Invalid if price closes above the sweep high before the limit fills"
-                                )
-                            )
-                            last, pending = i, None
+            if sweep - lookback_start < 5:
+                continue
 
-                else:
-                    body = c[i - 1] - o[i - 1]
-                    fvg = h[i - 2] < l[i]
-                    mss = c[i - 1] > h[max(s - 3, 0):i - 1].max()
+            # 3. Check displacement and structural MSS.
+            body = (
+                o[displacement] - c[displacement]
+                if side == -1
+                else c[displacement] - o[displacement]
+            )
 
-                    ob = (
-                        fvg and
-                        order_block_overlaps_fvg(1, s, i, o, h, l, c)
-                    )
+            if body < p["disp_atr"] * a[displacement]:
+                continue
 
-                    if fvg and mss and ob and body >= p["disp_atr"] * a[i - 1]:
-                        entry = (h[i - 2] + l[i]) / 2
-                        slp = l[s:i + 1].min() - p["sl_buf"] * a[i]
-                        risk = entry - slp
+            if side == -1:
+                structure_level = np.min(
+                    l[lookback_start:sweep]
+                )
+                mss = c[displacement] < structure_level
+            else:
+                structure_level = np.max(
+                    h[lookback_start:sweep]
+                )
+                mss = c[displacement] > structure_level
 
-                        if entry < c[i] and 0.3 * a[i] <= risk <= 4 * a[i]:
-                            sigs.append(
-                                Signal(
-                                    i, df.index[i], symbol, self.name, self.mode,
-                                    1, entry, slp, entry + p["rr"] * risk,
-                                    p["rr"], "limit", p["expiry"],
-                                    f"{pending['level']} sweep -> MSS + FVG + OB (long)",
-                                    sess[i], self.family, p["interval"], str(reg[i]),
-                                    "Invalid if price closes below the sweep low before the limit fills"
-                                )
-                            )
-                            last, pending = i, None
+            if not mss:
+                continue
+
+            # 4. Find the FVG formed by the three-candle pattern.
+            fvg = fvg_zone(side, i, h, l)
+
+            if fvg is None:
+                continue
+
+            # 5. Find the last opposing candle before displacement.
+            ob = find_order_block(
+                side, sweep, displacement, o, h, l, c
+            )
+
+            if ob is None:
+                continue
+
+            # 6. Require actual price overlap between the OB and FVG.
+            overlap = ob_fvg_overlap(ob, fvg)
+
+            if overlap is None:
+                continue
+
+            entry = (overlap[0] + overlap[1]) / 2.0
+
+            # Stop beyond the sweep extreme.
+            if side == -1:
+                slp = (
+                    np.max(h[sweep:i + 1])
+                    + p["sl_buf"] * a[i]
+                )
+                risk = slp - entry
+
+                valid_entry = entry > c[i]
+                tp = entry - p["rr"] * risk
+
+            else:
+                slp = (
+                    np.min(l[sweep:i + 1])
+                    - p["sl_buf"] * a[i]
+                )
+                risk = entry - slp
+
+                valid_entry = entry < c[i]
+                tp = entry + p["rr"] * risk
+
+            if not valid_entry:
+                continue
+
+            if not (0.3 * a[i] <= risk <= 4.0 * a[i]):
+                continue
+
+            direction = "short" if side == -1 else "long"
+
+            reason = (
+                f"{pending['level']} sweep -> MSS -> displacement "
+                f"-> FVG + OB overlap ({direction}); "
+                f"OB candle {df.index[ob[2]]}"
+            )
+
+            invalidation = (
+                "Invalid if price closes above the sweep high "
+                "before the limit fills"
+                if side == -1
+                else "Invalid if price closes below the sweep low "
+                     "before the limit fills"
+            )
+
+            sigs.append(
+                Signal(
+                    i,
+                    df.index[i],
+                    symbol,
+                    self.name,
+                    self.mode,
+                    side,
+                    entry,
+                    slp,
+                    tp,
+                    p["rr"],
+                    "limit",
+                    p["expiry"],
+                    reason,
+                    sess[i],
+                    self.family,
+                    p["interval"],
+                    str(reg[i]),
+                    invalidation,
+                )
+            )
+
+            last_signal = i
+            pending = None
 
         return sigs
